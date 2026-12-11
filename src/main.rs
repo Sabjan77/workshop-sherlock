@@ -1,5 +1,7 @@
 mod attendance_cron;
+mod camera_service;
 mod config;
+mod detection_service;
 mod vlm_service;
 mod voice_service;
 mod whatsapp_service;
@@ -8,14 +10,20 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Json, Router,
+};
+use camera_service::{
+    capture_single_snapshot, discover_cameras, fetch_all_cameras, parse_polygons, CameraRecord,
 };
 use chrono::{DateTime, Utc};
 use config::AppConfig;
+use detection_service::{
+    CameraDetectionConfig, CameraRole, DetectionEngine, DetectionEvent, DetectionThresholds, Point,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sqlx::{postgres::PgPoolOptions, PgPool, Row};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -28,6 +36,7 @@ struct AppState {
     pool: PgPool,
     http: Client,
     config: Arc<AppConfig>,
+    detection_engine: Arc<DetectionEngine>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,6 +75,31 @@ struct FieldReturnRequest {
     staff_ids: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateCameraRequest {
+    id: Option<String>,
+    name: String,
+    zone: Option<String>,
+    rtsp_url: Option<String>,
+    role: Option<String>,
+    count_visitors: Option<bool>,
+    dwell_threshold_secs: Option<i32>,
+    include_polygons: Option<Vec<Vec<Point>>>,
+    exclude_polygons: Option<Vec<Vec<Point>>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateCameraConfigRequest {
+    name: Option<String>,
+    zone: Option<String>,
+    rtsp_url: Option<String>,
+    role: Option<String>,
+    count_visitors: Option<bool>,
+    dwell_threshold_secs: Option<i32>,
+    include_polygons: Option<Vec<Vec<Point>>>,
+    exclude_polygons: Option<Vec<Vec<Point>>>,
+}
+
 #[derive(Debug, Serialize)]
 struct StaffItem {
     id: String,
@@ -88,14 +122,6 @@ struct GroupItem {
     member_ids: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct CameraItem {
-    id: String,
-    name: String,
-    zone: String,
-    online: bool,
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = dotenvy::dotenv();
@@ -114,6 +140,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let http = Client::builder().build()?;
 
+    let initial_thresholds = match load_admin_settings_map(&pool).await {
+        Ok(settings) => extract_thresholds(&settings),
+        Err(err) => {
+            warn!(error = %err, "Using default detection thresholds on startup");
+            DetectionThresholds::default()
+        }
+    };
+    let detection_engine = Arc::new(DetectionEngine::new(initial_thresholds));
+
     // Start 24/7 background attendance dead-man switch + 6h disk/WAHA janitor
     attendance_cron::spawn_attendance_cron(pool.clone(), http.clone(), (*config).clone());
 
@@ -121,12 +156,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pool,
         http,
         config: config.clone(),
+        detection_engine,
     };
 
     let app = Router::new()
         .route("/api/health", get(health_check))
         .route("/api/overview", get(get_overview))
+        .route("/api/cameras", get(list_cameras).post(create_camera))
+        .route("/api/cameras/discover", post(discover_cameras_handler))
+        .route("/api/cameras/:id", delete(delete_camera))
+        .route("/api/cameras/:id/config", patch(update_camera_config))
+        .route("/api/cameras/:id/snapshot", post(capture_camera_snapshot))
         .route("/api/cameras/:id/toggle", post(toggle_camera))
+        .route("/api/detections/ingest", post(ingest_detection))
+        .route(
+            "/api/admin/settings",
+            get(get_admin_settings).patch(update_admin_settings),
+        )
         .route("/api/groups", get(list_groups).post(create_group))
         .route("/api/groups/:id", patch(update_group))
         .route("/api/field/dispatch", post(dispatch_field_crew))
@@ -177,21 +223,7 @@ async fn get_overview(State(state): State<AppState>) -> Result<Json<Value>, (Sta
         .collect();
 
     let groups = fetch_groups(&state.pool).await.map_err(internal_err)?;
-
-    let cam_rows = sqlx::query("SELECT id, name, zone, online FROM public.camera_status ORDER BY id")
-        .fetch_all(&state.pool)
-        .await
-        .map_err(internal_err)?;
-
-    let cameras: Vec<CameraItem> = cam_rows
-        .into_iter()
-        .map(|r| CameraItem {
-            id: r.get("id"),
-            name: r.get("name"),
-            zone: r.get("zone"),
-            online: r.get("online"),
-        })
-        .collect();
+    let cameras = fetch_all_cameras(&state.pool).await.map_err(internal_err)?;
 
     let online_cams = cameras.iter().filter(|c| c.online).count();
     let total_cams = cameras.len();
@@ -214,12 +246,551 @@ async fn get_overview(State(state): State<AppState>) -> Result<Json<Value>, (Sta
     })))
 }
 
+fn validate_camera_role(role: &str) -> Result<&'static str, (StatusCode, String)> {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "front_apron" => Ok("front_apron"),
+        "inside_bay" => Ok("inside_bay"),
+        "rear_perimeter" => Ok("rear_perimeter"),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid camera role. Expected front_apron, inside_bay, or rear_perimeter.".to_string(),
+        )),
+    }
+}
+
+async fn list_cameras(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let cameras = fetch_all_cameras(&state.pool).await.map_err(internal_err)?;
+    let online_count = cameras.iter().filter(|c| c.online).count();
+    let total_count = cameras.len();
+    Ok(Json(json!({
+        "cameras": cameras,
+        "online_count": online_count,
+        "total_count": total_count
+    })))
+}
+
+async fn create_camera(
+    State(state): State<AppState>,
+    Json(payload): Json<CreateCameraRequest>,
+) -> Result<Json<CameraRecord>, (StatusCode, String)> {
+    let trimmed_name = payload.name.trim();
+    if trimmed_name.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Camera name cannot be empty.".to_string(),
+        ));
+    }
+
+    let role_str = match payload.role.as_deref() {
+        Some(r) => validate_camera_role(r)?,
+        None => "front_apron",
+    };
+
+    let cam_id = payload
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("cam_{}", &uuid::Uuid::new_v4().to_string()[..8]));
+
+    let zone = payload
+        .zone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Workshop Zone")
+        .to_string();
+
+    let rtsp_url = payload
+        .rtsp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    let count_visitors = payload
+        .count_visitors
+        .unwrap_or(role_str != "rear_perimeter");
+    let dwell_threshold_secs = payload
+        .dwell_threshold_secs
+        .unwrap_or(if role_str == "front_apron" { 15 } else { 0 })
+        .max(0);
+
+    let include_polygons = payload.include_polygons.unwrap_or_default();
+    let exclude_polygons = payload.exclude_polygons.unwrap_or_default();
+
+    let row = sqlx::query(
+        r#"
+        INSERT INTO public.camera_status (
+            id, name, zone, rtsp_url, role, count_visitors, dwell_threshold_secs,
+            include_polygons, exclude_polygons, online, auto_detected, updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE, FALSE, NOW())
+        RETURNING
+            id, name, zone, rtsp_url, role, count_visitors, dwell_threshold_secs,
+            include_polygons, exclude_polygons, online, auto_detected, last_heartbeat, last_snapshot_at
+        "#,
+    )
+    .bind(&cam_id)
+    .bind(trimmed_name)
+    .bind(&zone)
+    .bind(&rtsp_url)
+    .bind(role_str)
+    .bind(count_visitors)
+    .bind(dwell_threshold_secs)
+    .bind(serde_json::to_value(&include_polygons).unwrap_or_else(|_| json!([])))
+    .bind(serde_json::to_value(&exclude_polygons).unwrap_or_else(|_| json!([])))
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal_err)?;
+
+    Ok(Json(CameraRecord {
+        id: row.get("id"),
+        name: row.get("name"),
+        zone: row.get("zone"),
+        rtsp_url: row.get("rtsp_url"),
+        role: row.get("role"),
+        count_visitors: row.get("count_visitors"),
+        dwell_threshold_secs: row.get("dwell_threshold_secs"),
+        include_polygons: parse_polygons(row.get("include_polygons")),
+        exclude_polygons: parse_polygons(row.get("exclude_polygons")),
+        online: row.get("online"),
+        auto_detected: row.get("auto_detected"),
+        last_heartbeat: row.get("last_heartbeat"),
+        last_snapshot_at: row.get("last_snapshot_at"),
+    }))
+}
+
+async fn discover_cameras_handler(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let result = discover_cameras(&state.pool, &state.config)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(Json(json!({
+        "cameras": result.cameras,
+        "online_count": result.online_count,
+        "total_count": result.total_count,
+        "probed_count": result.probed_count,
+        "discovered_at_local": state.config.format_local_datetime(result.discovered_at)
+    })))
+}
+
+async fn update_camera_config(
+    State(state): State<AppState>,
+    Path(cam_id): Path<String>,
+    Json(payload): Json<UpdateCameraConfigRequest>,
+) -> Result<Json<CameraRecord>, (StatusCode, String)> {
+    let existing = sqlx::query(
+        r#"
+        SELECT
+            id, name, zone, rtsp_url, role, count_visitors, dwell_threshold_secs,
+            include_polygons, exclude_polygons, online, auto_detected, last_heartbeat, last_snapshot_at
+        FROM public.camera_status
+        WHERE id = $1
+        "#,
+    )
+    .bind(&cam_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_err)?
+    .ok_or((StatusCode::NOT_FOUND, "Camera not found".to_string()))?;
+
+    let name = match payload.name {
+        Some(ref n) if !n.trim().is_empty() => n.trim().to_string(),
+        Some(_) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Camera name cannot be empty.".to_string(),
+            ))
+        }
+        None => existing.get("name"),
+    };
+
+    let zone = match payload.zone {
+        Some(ref z) if !z.trim().is_empty() => z.trim().to_string(),
+        _ => existing.get("zone"),
+    };
+
+    let rtsp_url = match payload.rtsp_url {
+        Some(ref u) => {
+            let trimmed = u.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => existing.get("rtsp_url"),
+    };
+
+    let role = match payload.role.as_deref() {
+        Some(r) => validate_camera_role(r)?.to_string(),
+        None => existing.get("role"),
+    };
+
+    let count_visitors = payload
+        .count_visitors
+        .unwrap_or_else(|| existing.get("count_visitors"));
+
+    let dwell_threshold_secs = payload
+        .dwell_threshold_secs
+        .unwrap_or_else(|| existing.get("dwell_threshold_secs"))
+        .max(0);
+
+    let include_polygons = match payload.include_polygons {
+        Some(polys) => serde_json::to_value(polys).unwrap_or_else(|_| json!([])),
+        None => existing.get("include_polygons"),
+    };
+
+    let exclude_polygons = match payload.exclude_polygons {
+        Some(polys) => serde_json::to_value(polys).unwrap_or_else(|_| json!([])),
+        None => existing.get("exclude_polygons"),
+    };
+
+    let updated = sqlx::query(
+        r#"
+        UPDATE public.camera_status
+        SET name = $1,
+            zone = $2,
+            rtsp_url = $3,
+            role = $4,
+            count_visitors = $5,
+            dwell_threshold_secs = $6,
+            include_polygons = $7,
+            exclude_polygons = $8,
+            updated_at = NOW()
+        WHERE id = $9
+        RETURNING
+            id, name, zone, rtsp_url, role, count_visitors, dwell_threshold_secs,
+            include_polygons, exclude_polygons, online, auto_detected, last_heartbeat, last_snapshot_at
+        "#,
+    )
+    .bind(&name)
+    .bind(&zone)
+    .bind(&rtsp_url)
+    .bind(&role)
+    .bind(count_visitors)
+    .bind(dwell_threshold_secs)
+    .bind(&include_polygons)
+    .bind(&exclude_polygons)
+    .bind(&cam_id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(internal_err)?;
+
+    Ok(Json(CameraRecord {
+        id: updated.get("id"),
+        name: updated.get("name"),
+        zone: updated.get("zone"),
+        rtsp_url: updated.get("rtsp_url"),
+        role: updated.get("role"),
+        count_visitors: updated.get("count_visitors"),
+        dwell_threshold_secs: updated.get("dwell_threshold_secs"),
+        include_polygons: parse_polygons(updated.get("include_polygons")),
+        exclude_polygons: parse_polygons(updated.get("exclude_polygons")),
+        online: updated.get("online"),
+        auto_detected: updated.get("auto_detected"),
+        last_heartbeat: updated.get("last_heartbeat"),
+        last_snapshot_at: updated.get("last_snapshot_at"),
+    }))
+}
+
+async fn delete_camera(
+    State(state): State<AppState>,
+    Path(cam_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let result = sqlx::query("DELETE FROM public.camera_status WHERE id = $1")
+        .bind(&cam_id)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_err)?;
+
+    if result.rows_affected() == 0 {
+        return Err((StatusCode::NOT_FOUND, "Camera not found".to_string()));
+    }
+
+    Ok(Json(json!({ "id": cam_id, "deleted": true })))
+}
+
+async fn capture_camera_snapshot(
+    State(state): State<AppState>,
+    Path(cam_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let row = sqlx::query("SELECT id, name, rtsp_url FROM public.camera_status WHERE id = $1")
+        .bind(&cam_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(internal_err)?
+        .ok_or((StatusCode::NOT_FOUND, "Camera not found".to_string()))?;
+
+    let camera_name: String = row.get("name");
+    let rtsp_url: Option<String> = row.get("rtsp_url");
+
+    let snapshot = capture_single_snapshot(rtsp_url.as_deref(), &cam_id, &camera_name).await;
+
+    let _ = sqlx::query(
+        "UPDATE public.camera_status SET last_snapshot_at = NOW(), updated_at = NOW() WHERE id = $1",
+    )
+    .bind(&cam_id)
+    .execute(&state.pool)
+    .await;
+
+    Ok(Json(json!({
+        "camera_id": snapshot.camera_id,
+        "camera_name": snapshot.camera_name,
+        "data_url": snapshot.data_url,
+        "source": snapshot.source,
+        "captured_at": snapshot.captured_at,
+        "captured_at_local": state.config.format_local_datetime(snapshot.captured_at),
+        "message": snapshot.message
+    })))
+}
+
+async fn ingest_detection(
+    State(state): State<AppState>,
+    Json(event): Json<DetectionEvent>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let cam_row = sqlx::query(
+        r#"
+        SELECT id, name, zone, role, count_visitors, dwell_threshold_secs, include_polygons, exclude_polygons
+        FROM public.camera_status
+        WHERE id = $1
+        "#,
+    )
+    .bind(&event.camera_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(internal_err)?
+    .ok_or((StatusCode::NOT_FOUND, "Camera not found".to_string()))?;
+
+    let camera_name: String = cam_row.get("name");
+    let camera_zone: String = cam_row.get("zone");
+    let role_str: String = cam_row.get("role");
+    let role = CameraRole::from_str_lossy(&role_str);
+
+    let cam_cfg = CameraDetectionConfig {
+        camera_id: cam_row.get("id"),
+        role,
+        count_visitors: cam_row.get("count_visitors"),
+        dwell_threshold_secs: cam_row.get::<i32, _>("dwell_threshold_secs") as i64,
+        include_polygons: parse_polygons(cam_row.get("include_polygons")),
+        exclude_polygons: parse_polygons(cam_row.get("exclude_polygons")),
+    };
+
+    let outcome = state.detection_engine.process_detection(&event, &cam_cfg);
+
+    // 1. Staff attendance heartbeat
+    if let Some(ref staff_id) = outcome.staff_heartbeat_id {
+        let _ = sqlx::query(
+            "UPDATE public.staff SET last_seen_at = NOW(), camera_zone = $1 WHERE id = $2",
+        )
+        .bind(&camera_zone)
+        .bind(staff_id)
+        .execute(&state.pool)
+        .await;
+
+        let _ = sqlx::query(
+            "UPDATE public.attendance_logs SET last_seen_at = NOW() WHERE staff_id = $1 AND exit_time IS NULL",
+        )
+        .bind(staff_id)
+        .execute(&state.pool)
+        .await;
+    }
+
+    // 2. Confirmed walk-in visitor volume increment
+    if outcome.counted_as_visitor {
+        let (recorded_date, hour_of_day) = state.config.local_date_and_hour(event.timestamp);
+        if let Err(err) = sqlx::query(
+            r#"
+            INSERT INTO public.hourly_visitor_volume (recorded_date, hour_of_day, walkin_visitors)
+            VALUES ($1, $2, 1)
+            ON CONFLICT (recorded_date, hour_of_day)
+            DO UPDATE SET walkin_visitors = public.hourly_visitor_volume.walkin_visitors + 1
+            "#,
+        )
+        .bind(recorded_date)
+        .bind(hour_of_day)
+        .execute(&state.pool)
+        .await
+        {
+            warn!(error = %err, "Failed incrementing hourly_visitor_volume");
+        }
+    }
+
+    // 3. Rear perimeter security alert logging + optional WhatsApp dispatch
+    if outcome.trigger_rear_security_alert {
+        let person_label = event
+            .person_label
+            .clone()
+            .unwrap_or_else(|| "Unknown Person".to_string());
+        let summary = format!(
+            "Rear perimeter alert on {} ({}): unknown person detected inside monitored boundary.",
+            camera_name, camera_zone
+        );
+
+        if let Err(err) = sqlx::query(
+            r#"
+            INSERT INTO public.surveillance_events (camera_id, event_type, person_label, ai_summary)
+            VALUES ($1, 'rear_perimeter_alert', $2, $3)
+            "#,
+        )
+        .bind(&event.camera_id)
+        .bind(&person_label)
+        .bind(&summary)
+        .execute(&state.pool)
+        .await
+        {
+            warn!(error = %err, "Failed inserting rear_perimeter_alert into surveillance_events");
+        }
+
+        let whatsapp_enabled = load_admin_settings_map(&state.pool)
+            .await
+            .ok()
+            .and_then(|m| m.get("whatsapp_rear_alerts").and_then(Value::as_bool))
+            .unwrap_or(true);
+
+        if whatsapp_enabled {
+            if let Some(chat_id) = state.config.owner_whatsapp_chat_id.clone() {
+                let http = state.http.clone();
+                let waha_url = state.config.waha_url.clone();
+                let waha_session = state.config.waha_session.clone();
+                let waha_api_key = state.config.waha_api_key.clone();
+                let local_time = state.config.format_local_datetime(event.timestamp);
+                let msg = format!(
+                    "Workshop Sherlock Alert: {} at {} ({}).",
+                    summary, local_time, event.camera_id
+                );
+
+                tokio::spawn(async move {
+                    if let Err(err) = whatsapp_service::send_whatsapp_text(
+                        &http,
+                        &waha_url,
+                        &waha_session,
+                        waha_api_key.as_deref(),
+                        &chat_id,
+                        &msg,
+                    )
+                    .await
+                    {
+                        warn!(error = %err, "Failed sending rear perimeter WhatsApp alert");
+                    }
+                });
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "camera_id": event.camera_id,
+        "camera_role": role.as_str(),
+        "outcome": outcome,
+        "processed_at_local": state.config.format_local_datetime(Utc::now())
+    })))
+}
+
+async fn get_admin_settings(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let settings = load_admin_settings_map(&state.pool)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(json!({ "settings": Value::Object(settings) })))
+}
+
+async fn update_admin_settings(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let updates = match payload.get("settings").and_then(Value::as_object) {
+        Some(obj) => obj,
+        None => payload.as_object().ok_or((
+            StatusCode::BAD_REQUEST,
+            "Settings payload must be a JSON object.".to_string(),
+        ))?,
+    };
+
+    for (key, value) in updates {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO public.admin_settings (key, value, updated_at)
+            VALUES ($1, $2, NOW())
+            ON CONFLICT (key) DO UPDATE SET
+                value = EXCLUDED.value,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(trimmed)
+        .bind(value)
+        .execute(&state.pool)
+        .await
+        .map_err(internal_err)?;
+    }
+
+    let settings = load_admin_settings_map(&state.pool)
+        .await
+        .map_err(internal_err)?;
+    let thresholds = extract_thresholds(&settings);
+    state.detection_engine.update_thresholds(thresholds);
+
+    Ok(Json(json!({
+        "settings": Value::Object(settings),
+        "updated": true
+    })))
+}
+
+async fn load_admin_settings_map(pool: &PgPool) -> Result<Map<String, Value>, sqlx::Error> {
+    let rows = sqlx::query("SELECT key, value FROM public.admin_settings ORDER BY key")
+        .fetch_all(pool)
+        .await?;
+
+    let mut map = Map::new();
+    for row in rows {
+        let key: String = row.get("key");
+        let value: Value = row.get("value");
+        map.insert(key, value);
+    }
+    Ok(map)
+}
+
+fn extract_thresholds(settings: &Map<String, Value>) -> DetectionThresholds {
+    let defaults = DetectionThresholds::default();
+    let dedup_cooldown_mins = settings
+        .get("dedup_cooldown_mins")
+        .and_then(Value::as_i64)
+        .unwrap_or(defaults.dedup_cooldown_mins)
+        .max(1);
+    let cross_cam_handoff_secs = settings
+        .get("cross_cam_handoff_secs")
+        .and_then(Value::as_i64)
+        .unwrap_or(defaults.cross_cam_handoff_secs)
+        .max(0);
+    let staff_interaction_secs = settings
+        .get("staff_interaction_secs")
+        .and_then(Value::as_i64)
+        .unwrap_or(defaults.staff_interaction_secs)
+        .max(0);
+
+    DetectionThresholds {
+        dedup_cooldown_mins,
+        cross_cam_handoff_secs,
+        staff_interaction_secs,
+    }
+}
+
 async fn toggle_camera(
     State(state): State<AppState>,
     Path(cam_id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let row = sqlx::query(
-        "UPDATE public.camera_status SET online = NOT online, last_heartbeat = NOW() WHERE id = $1 RETURNING id, online",
+        "UPDATE public.camera_status SET online = NOT online, last_heartbeat = NOW(), updated_at = NOW() WHERE id = $1 RETURNING id, online",
     )
     .bind(&cam_id)
     .fetch_optional(&state.pool)
@@ -233,7 +804,9 @@ async fn toggle_camera(
     })))
 }
 
-async fn list_groups(State(state): State<AppState>) -> Result<Json<Vec<GroupItem>>, (StatusCode, String)> {
+async fn list_groups(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<GroupItem>>, (StatusCode, String)> {
     let groups = fetch_groups(&state.pool).await.map_err(internal_err)?;
     Ok(Json(groups))
 }
@@ -244,7 +817,10 @@ async fn create_group(
 ) -> Result<Json<GroupItem>, (StatusCode, String)> {
     let trimmed = payload.name.trim();
     if trimmed.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Group name cannot be empty".to_string()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Group name cannot be empty".to_string(),
+        ));
     }
     let id = format!("g_{}", &uuid::Uuid::new_v4().to_string()[..8]);
 
@@ -279,7 +855,10 @@ async fn update_group(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let trimmed = payload.name.trim();
     if trimmed.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Group name cannot be empty".to_string()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Group name cannot be empty".to_string(),
+        ));
     }
 
     sqlx::query("UPDATE public.worker_groups SET name = $1, updated_at = NOW() WHERE id = $2")
@@ -307,7 +886,9 @@ async fn update_group(
         }
     }
 
-    Ok(Json(json!({ "id": group_id, "name": trimmed, "updated": true })))
+    Ok(Json(
+        json!({ "id": group_id, "name": trimmed, "updated": true }),
+    ))
 }
 
 async fn dispatch_field_crew(
@@ -315,7 +896,10 @@ async fn dispatch_field_crew(
     Json(payload): Json<FieldDispatchRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     if payload.staff_ids.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Select at least one technician".to_string()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Select at least one technician".to_string(),
+        ));
     }
 
     let names_rows = sqlx::query("SELECT id, name FROM public.staff WHERE id = ANY($1)")
@@ -402,7 +986,10 @@ async fn return_field_crew(
     Json(payload): Json<FieldReturnRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     if payload.staff_ids.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Provide at least one staff_id".to_string()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Provide at least one staff_id".to_string(),
+        ));
     }
 
     sqlx::query(
@@ -446,7 +1033,9 @@ async fn return_field_crew(
     })))
 }
 
-async fn get_work_history(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, String)> {
+async fn get_work_history(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, String)> {
     let rows = sqlx::query(
         r#"
         SELECT id, group_name, staff_names, owner_name, site_name, job_type, latitude, longitude, source, status, dispatched_at, returned_at
@@ -501,7 +1090,8 @@ async fn handle_voice_command(
     let groups = fetch_groups(&state.pool).await.map_err(internal_err)?;
     let known_groups: Vec<String> = groups.iter().map(|g| g.name.clone()).collect();
 
-    let outcome = parse_voice_command(&state.http, &state.config, &req, &known_staff, &known_groups).await;
+    let outcome =
+        parse_voice_command(&state.http, &state.config, &req, &known_staff, &known_groups).await;
     let intent = outcome.intent;
     let detected_lang = intent.detected_language.clone();
     let is_nepali = detected_lang.starts_with("ne");
@@ -512,10 +1102,10 @@ async fn handle_voice_command(
     let mut matched_group_name: Option<String> = None;
 
     if let Some(ref gname) = intent.group_name {
-        if let Some(g) = groups
-            .iter()
-            .find(|g| g.name.eq_ignore_ascii_case(gname) || g.name.to_lowercase().contains(&gname.to_lowercase()))
-        {
+        if let Some(g) = groups.iter().find(|g| {
+            g.name.eq_ignore_ascii_case(gname)
+                || g.name.to_lowercase().contains(&gname.to_lowercase())
+        }) {
             matched_group_id = Some(g.id.clone());
             matched_group_name = Some(g.name.clone());
             target_ids.extend(g.member_ids.clone());
@@ -535,7 +1125,11 @@ async fn handle_voice_command(
     }
 
     if !intent.exclude_names.is_empty() {
-        let excl: Vec<String> = intent.exclude_names.iter().map(|e| e.to_lowercase()).collect();
+        let excl: Vec<String> = intent
+            .exclude_names
+            .iter()
+            .map(|e| e.to_lowercase())
+            .collect();
         target_ids.retain(|id| {
             let name = staff_pairs
                 .iter()
@@ -722,5 +1316,5 @@ async fn fetch_groups(pool: &PgPool) -> Result<Vec<GroupItem>, sqlx::Error> {
 }
 
 fn internal_err<E: std::fmt::Display>(err: E) -> (StatusCode, String) {
-    (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+    (StatusCode, String);
 }
