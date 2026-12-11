@@ -503,7 +503,8 @@ async fn handle_voice_command(
 
     let outcome = parse_voice_command(&state.http, &state.config, &req, &known_staff, &known_groups).await;
     let intent = outcome.intent;
-    let mut executed = false;
+    let detected_lang = intent.detected_language.clone();
+    let is_nepali = detected_lang.starts_with("ne");
 
     // Resolve target staff IDs from group_name and/or staff_names minus exclude_names
     let mut target_ids: Vec<String> = Vec::new();
@@ -545,6 +546,56 @@ async fn handle_voice_command(
         });
     }
 
+    // If talk-back mode is enabled and dispatch is missing owner or site, ask follow-up question first
+    if req.talk_back_mode
+        && intent.action == "dispatch"
+        && !target_ids.is_empty()
+        && !intent.missing_slots.is_empty()
+    {
+        let awaiting_slot = intent.missing_slots[0].clone();
+        let follow_up_question = if is_nepali {
+            intent
+                .follow_up_question_ne
+                .clone()
+                .unwrap_or_else(|| "कृपया थप विवरण भन्नुहोस्।".to_string())
+        } else {
+            intent
+                .follow_up_question_en
+                .clone()
+                .unwrap_or_else(|| "Please provide the missing job detail.".to_string())
+        };
+
+        if let Err(e) = sqlx::query(
+            r#"
+            INSERT INTO public.voice_command_logs (transcript, language, parsed_intent, model_used, executed, reply_text)
+            VALUES ($1, $2, $3, $4, FALSE, $5)
+            "#,
+        )
+        .bind(&req.transcript)
+        .bind(&detected_lang)
+        .bind(serde_json::to_value(&intent).unwrap_or_else(|_| json!({})))
+        .bind(&outcome.model_used)
+        .bind(&follow_up_question)
+        .execute(&state.pool)
+        .await
+        {
+            warn!(error = %e, "Failed logging voice follow-up turn to Supabase");
+        }
+
+        return Ok(Json(json!({
+            "executed": false,
+            "needs_follow_up": true,
+            "awaiting_slot": awaiting_slot,
+            "follow_up_question": follow_up_question,
+            "detected_language": detected_lang,
+            "model_used": outcome.model_used,
+            "intent": intent,
+            "reply_text": follow_up_question
+        })));
+    }
+
+    let mut executed = false;
+
     match intent.action.as_str() {
         "dispatch" if !target_ids.is_empty() => {
             let dispatch_req = FieldDispatchRequest {
@@ -554,7 +605,7 @@ async fn handle_voice_command(
                 owner_name: intent
                     .owner_name
                     .clone()
-                    .unwrap_or_else(|| "Voice Client".to_string()),
+                    .unwrap_or_else(|| "Walk-in Client".to_string()),
                 site_name: intent
                     .site_name
                     .clone()
@@ -611,7 +662,7 @@ async fn handle_voice_command(
         _ => {}
     }
 
-    let reply_text = if req.language.starts_with("ne") {
+    let reply_text = if is_nepali {
         intent.reply_ne.clone()
     } else {
         intent.reply_en.clone()
@@ -624,7 +675,7 @@ async fn handle_voice_command(
         "#,
     )
     .bind(&req.transcript)
-    .bind(&req.language)
+    .bind(&detected_lang)
     .bind(serde_json::to_value(&intent).unwrap_or_else(|_| json!({})))
     .bind(&outcome.model_used)
     .bind(executed)
@@ -637,6 +688,10 @@ async fn handle_voice_command(
 
     Ok(Json(json!({
         "executed": executed,
+        "needs_follow_up": false,
+        "awaiting_slot": Value::Null,
+        "follow_up_question": Value::Null,
+        "detected_language": detected_lang,
         "model_used": outcome.model_used,
         "intent": intent,
         "reply_text": reply_text
