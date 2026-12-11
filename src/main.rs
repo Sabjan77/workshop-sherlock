@@ -174,7 +174,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             get(get_admin_settings).patch(update_admin_settings),
         )
         .route("/api/groups", get(list_groups).post(create_group))
-        .route("/api/groups/:id", patch(update_group))
+        .route("/api/groups/:id", patch(update_group)))
         .route("/api/field/dispatch", post(dispatch_field_crew))
         .route("/api/field/return", post(return_field_crew))
         .route("/api/work-history", get(get_work_history))
@@ -246,7 +246,7 @@ async fn get_overview(State(state): State<AppState>) -> Result<Json<Value>, (Sta
     })))
 }
 
-fn validate_camera_role(role: &str) -> Result<&'static str, (StatusCode, String)> {
+fn validate_camera_role(role: &str) -> Result<&static str, (StatusCode, String)> {
     match role.trim().to_ascii_lowercase().as_str() {
         "front_apron" => Ok("front_apron"),
         "inside_bay" => Ok("inside_bay"),
@@ -1316,5 +1316,5 @@ async fn fetch_groups(pool: &PgPool) -> Result<Vec<GroupItem>, sqlx::Error> {
 }
 
 fn internal_err<E: std::fmt::Display>(err: E) -> (StatusCode, String) {
-    (StatusCode, String);
+    (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
 }
