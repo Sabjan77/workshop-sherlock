@@ -1,4 +1,4 @@
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, Timelike, Utc};
 use std::env;
 
 #[derive(Debug, Clone)]
@@ -12,6 +12,7 @@ pub struct AppConfig {
     pub waha_session: String,
     pub waha_api_key: Option<String>,
     pub owner_whatsapp_chat_id: Option<String>,
+    pub camera_rtsp_urls: Vec<String>,
     pub staff_absence_timeout_minutes: i64,
     pub event_retention_days: i64,
     pub pending_retention_days: i64,
@@ -60,6 +61,13 @@ impl AppConfig {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
 
+        let camera_rtsp_urls = env::var("CAMERA_RTSP_URLS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
         let staff_absence_timeout_minutes = env::var("STAFF_ABSENCE_TIMEOUT_MINUTES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -99,6 +107,7 @@ impl AppConfig {
             waha_session,
             waha_api_key,
             owner_whatsapp_chat_id,
+            camera_rtsp_urls,
             staff_absence_timeout_minutes,
             event_retention_days,
             pending_retention_days,
@@ -108,18 +117,27 @@ impl AppConfig {
         })
     }
 
+    fn local_offset(&self) -> FixedOffset {
+        FixedOffset::east_opt(self.timezone_offset_minutes * 60)
+            .unwrap_or_else(|| FixedOffset::east_opt(345 * 60).expect("valid offset"))
+    }
+
     pub fn format_local_time(&self, utc_dt: DateTime<Utc>) -> String {
-        let offset = FixedOffset::east_opt(self.timezone_offset_minutes * 60)
-            .unwrap_or_else(|| FixedOffset::east_opt(345 * 60).expect("valid offset"));
-        utc_dt.with_timezone(&offset).format("%I:%M %p").to_string()
+        utc_dt
+            .with_timezone(&self.local_offset())
+            .format("%I:%M %p")
+            .to_string()
     }
 
     pub fn format_local_datetime(&self, utc_dt: DateTime<Utc>) -> String {
-        let offset = FixedOffset::east_opt(self.timezone_offset_minutes * 60)
-            .unwrap_or_else(|| FixedOffset::east_opt(345 * 60).expect("valid offset"));
         utc_dt
-            .with_timezone(&offset)
+            .with_timezone(&self.local_offset())
             .format("%d %b %Y, %I:%M %p")
             .to_string()
+    }
+
+    pub fn local_date_and_hour(&self, utc_dt: DateTime<Utc>) -> (NaiveDate, i16) {
+        let local = utc_dt.with_timezone(&self.local_offset());
+        (local.date_naive(), local.hour() as i16)
     }
 }
